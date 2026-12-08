@@ -1,0 +1,13 @@
+*.exe
+xmobile-admin-linux-amd64
+bin/
+build/
+.env
+*.env
+!deploy/*.env.example
+deploy/secrets/
+geo/*.dat
+geo/*.zip
+
+# Standalone build artifacts
+build-geo-list-standalone/build-geo-list

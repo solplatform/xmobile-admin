@@ -1,0 +1,16 @@
+[Unit]
+Description=XMobile Admin API
+After=network.target mysql.service mariadb.service
+
+[Service]
+Type=simple
+User=xmobile
+Group=xmobile
+WorkingDirectory=/opt/xmobile/admin
+EnvironmentFile=/etc/xmobile/xmobile-admin.env
+ExecStart=/opt/xmobile/admin/xmobile-admin
+Restart=on-failure
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
