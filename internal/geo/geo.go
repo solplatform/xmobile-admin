@@ -41,10 +41,10 @@ import (
 // GeoResult is the API response for geolocation.
 // All text fields (region, city) are in English when available.
 type GeoResult struct {
-	Country  string `json:"country"`
-	Region   string `json:"region"`
-	City     string `json:"city"`
-	District string `json:"district,omitempty"`
+	Country  string  `json:"country"`
+	Region   string  `json:"region"`
+	City     string  `json:"city"`
+	District string  `json:"district,omitempty"`
 	Lat      float64 `json:"lat,omitempty"`
 	Lng      float64 `json:"lng,omitempty"`
 	// RegionID and CityID are Sypex Geo IDs for precise tracking.
@@ -59,16 +59,16 @@ type GeoHierarchy struct {
 
 // GeoCountry represents a country with its regions.
 type GeoCountry struct {
-	CountryID   int         `json:"country_id"`
-	Country     string      `json:"country"`
-	Regions     []GeoRegion `json:"regions,omitempty"`
+	CountryID int         `json:"country_id"`
+	Country   string      `json:"country"`
+	Regions   []GeoRegion `json:"regions,omitempty"`
 }
 
 // GeoRegion represents a region with its cities.
 type GeoRegion struct {
-	RegionID   int       `json:"region_id"`
-	Region     string    `json:"region"`
-	Cities     []GeoCity `json:"cities,omitempty"`
+	RegionID int       `json:"region_id"`
+	Region   string    `json:"region"`
+	Cities   []GeoCity `json:"cities,omitempty"`
 }
 
 // GeoCity represents a city with its ID.
@@ -89,16 +89,17 @@ func (e *NotLoadedError) Error() string {
 
 // Manager handles IP geolocation via Sypex Geo City database.
 type Manager struct {
-	mu   sync.RWMutex
-	geo  sypexgeo.SxGEO
-	log  *log.Logger
+	mu     sync.RWMutex
+	geo    sypexgeo.SxGEO
+	log    *log.Logger
 	loaded bool
 
-	// Hierarchy is loaded from a pre-built JSON cache file.
-	hierarchyOnce sync.Once
-	hierarchy     *GeoHierarchy
-	hierarchyErr  error
-	cachePath     string
+	// Hierarchy is loaded lazily from a pre-built JSON cache file on first request.
+	// Using RWMutex instead of sync.Once so that a nil hierarchy (e.g. after file
+	// deletion or server restart) is always re-tried instead of caching a "not found"
+	// error forever.
+	hierarchy *GeoHierarchy
+	cachePath string
 }
 
 // NewManager creates a new geo manager using Sypex Geo City database.
@@ -172,24 +173,50 @@ func (m *Manager) GetGeo(ip net.IP) GeoResult {
 }
 
 // GetHierarchy returns the full geo hierarchy (countries → regions → cities).
-// Results are loaded from a pre-built JSON cache file (built by build-geo-list tool).
+// Results are loaded lazily from a pre-built JSON cache file on first request.
+// If the cache file is missing, returns an empty hierarchy (graceful
+// degradation) without caching it, so a later build-geo-list/Geo update is
+// picked up on the next request.
 func (m *Manager) GetHierarchy() (*GeoHierarchy, error) {
 	if !m.loaded {
 		return nil, ErrNotLoaded
 	}
 
-	m.hierarchyOnce.Do(func() {
-		m.hierarchy, m.hierarchyErr = m.loadHierarchyCache()
-	})
+	m.mu.RLock()
+	if m.hierarchy != nil {
+		h := m.hierarchy
+		m.mu.RUnlock()
+		return h, nil
+	}
+	m.mu.RUnlock()
 
-	return m.hierarchy, m.hierarchyErr
+	// Lazy load on first access (or after UpdateGeo reset it to nil).
+	m.mu.Lock()
+	defer m.mu.Unlock()
+
+	// Double-check after acquiring write lock.
+	if m.hierarchy != nil {
+		return m.hierarchy, nil
+	}
+
+	h, err := m.loadHierarchyCache()
+	if err != nil {
+		if os.IsNotExist(err) {
+			m.log.Printf("geo: hierarchy cache not found at %s — dropdowns unavailable (run build-geo-list or POST /geo/update)", m.cachePath)
+			return &GeoHierarchy{}, nil
+		}
+		return nil, err
+	}
+	m.hierarchy = h
+	return h, nil
 }
 
 // loadHierarchyCache loads hierarchy from the JSON cache file.
+// Returns os.ErrNotExist when the file does not exist yet.
 func (m *Manager) loadHierarchyCache() (*GeoHierarchy, error) {
 	data, err := os.ReadFile(m.cachePath)
 	if err != nil {
-		return nil, &CacheNotFoundError{path: m.cachePath}
+		return nil, err
 	}
 
 	var hierarchy GeoHierarchy
@@ -214,8 +241,8 @@ func (m *Manager) IsLoaded() bool {
 
 // GeoCountrySimple is a minimal country representation for dropdowns.
 type GeoCountrySimple struct {
-	CountryID   int    `json:"country_id"`
-	CountryISO  string `json:"country"`
+	CountryID  int    `json:"country_id"`
+	CountryISO string `json:"country"`
 }
 
 // GetCountries returns a list of all country ISO codes from the hierarchy.
@@ -421,11 +448,9 @@ func (m *Manager) UpdateGeo(cityURL, infoURL, targetDir string) error {
 		return fmt.Errorf("rename hierarchy: %w", err)
 	}
 
-	// Reload hierarchy in memory (reset sync.Once)
+	// Reload hierarchy in memory (reset so GetHierarchy re-reads from disk).
 	m.mu.Lock()
-	m.hierarchy = hierarchy
-	m.hierarchyErr = nil
-	m.hierarchyOnce = sync.Once{} // allow reload on next GetHierarchy call
+	m.hierarchy = nil
 	m.mu.Unlock()
 
 	totalCities := 0
@@ -682,13 +707,4 @@ func readTSV(path string, fn func([]string)) error {
 		fn(cols)
 	}
 	return sc.Err()
-}
-
-// CacheNotFoundError is returned when the hierarchy cache file is not found.
-type CacheNotFoundError struct {
-	path string
-}
-
-func (e *CacheNotFoundError) Error() string {
-	return "geo hierarchy cache not found: " + e.path
 }

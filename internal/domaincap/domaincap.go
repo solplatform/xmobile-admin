@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log"
 	"sync"
 	"time"
 
@@ -15,6 +16,21 @@ var (
 	ErrDomainDisabled   = errors.New("domain_disabled")
 	ErrDomainQuotaCheck = errors.New("domain_quota_check_failed")
 )
+
+// FallbackMaxAccounts is used when the catalog quota is unavailable
+// (no DNS hash / network error) so non-catalog domains keep working without
+// blocking admin creation with domain_quota_check_failed (503).
+const FallbackMaxAccounts = 9999
+
+func fallbackQuota() dnsquota.Result {
+	return dnsquota.Result{
+		Managed: true,
+		Payload: dnsquota.Payload{
+			Enabled:     true,
+			MaxAccounts: FallbackMaxAccounts,
+		},
+	}
+}
 
 // AccountLimitError carries the license numbers so the API can surface a
 // meaningful message (domain, current exposure, projected exposure).
@@ -42,6 +58,7 @@ type quotaCacheEntry struct {
 type Guard struct {
 	Store *store.Store
 	DNS   *dnsquota.Client
+	Log   *log.Logger
 
 	mu    sync.RWMutex
 	cache map[string]quotaCacheEntry
@@ -51,9 +68,6 @@ type Guard struct {
 // the domain is enabled: reaching the quota must never hide the existing tree
 // (admins still need to manage their accounts).
 func (g *Guard) AllowList(ctx context.Context, domain string) error {
-	if g.DNS == nil {
-		return nil
-	}
 	res, err := g.fetchCached(ctx, domain)
 	if err != nil {
 		return ErrDomainQuotaCheck
@@ -70,9 +84,6 @@ func (g *Guard) AllowList(ctx context.Context, domain string) error {
 // AllowCreate rejects creating one more account when the *actual* number of
 // accounts in the domain would exceed the licensed max_accounts.
 func (g *Guard) AllowCreate(ctx context.Context, domain string) error {
-	if g.DNS == nil {
-		return nil
-	}
 	n, err := g.Store.CountDomainAccounts(ctx, domain)
 	if err != nil {
 		return ErrDomainQuotaCheck
@@ -92,9 +103,6 @@ func (g *Guard) AllowCreate(ctx context.Context, domain string) error {
 // existingID == 0 means a brand-new account with [parentID] and [newQuota] is
 // about to be created; otherwise the quota of [existingID] is replaced.
 func (g *Guard) AllowQuotaGrant(ctx context.Context, domain string, existingID uint64, newQuota *int, parentID *uint64) error {
-	if g.DNS == nil {
-		return nil
-	}
 	rows, err := g.Store.ListDomainAccountNodes(ctx, domain)
 	if err != nil {
 		return ErrDomainQuotaCheck
@@ -253,14 +261,28 @@ func (g *Guard) fetchCached(ctx context.Context, domain string) (dnsquota.Result
 	if ok && now.Before(e.until) {
 		return e.res, nil
 	}
-	res, err := g.DNS.Fetch(ctx, domain)
-	if err == nil {
-		g.mu.Lock()
-		if g.cache == nil {
-			g.cache = make(map[string]quotaCacheEntry)
-		}
-		g.cache[domain] = quotaCacheEntry{res: res, until: time.Now().Add(quotaCacheTTL)}
-		g.mu.Unlock()
+
+	var res dnsquota.Result
+	var err error
+	if g.DNS == nil {
+		err = errors.New("dns quota client not configured")
+	} else {
+		res, err = g.DNS.Fetch(ctx, domain)
 	}
-	return res, err
+	if err != nil {
+		if g.Log != nil {
+			g.Log.Printf(
+				"domaincap: quota check failed for %s: %v — fallback max_accounts=%d",
+				domain, err, FallbackMaxAccounts,
+			)
+		}
+		res = fallbackQuota()
+	}
+	g.mu.Lock()
+	if g.cache == nil {
+		g.cache = make(map[string]quotaCacheEntry)
+	}
+	g.cache[domain] = quotaCacheEntry{res: res, until: time.Now().Add(quotaCacheTTL)}
+	g.mu.Unlock()
+	return res, nil
 }

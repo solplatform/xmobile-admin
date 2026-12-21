@@ -359,7 +359,7 @@ func (s *Server) cap() *domaincap.Guard {
 	if s.Cap != nil {
 		return s.Cap
 	}
-	return &domaincap.Guard{Store: s.Store, DNS: &dnsquota.Client{
+	return &domaincap.Guard{Store: s.Store, Log: s.Log, DNS: &dnsquota.Client{
 		BaseURL:    s.Config.DNSURL,
 		AccessHash: s.Config.DNSAccessHash,
 	}}

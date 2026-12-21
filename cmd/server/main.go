@@ -29,13 +29,14 @@ func main() {
 
 	capGuard := &domaincap.Guard{
 		Store: st,
+		Log:   logger,
 		DNS: &dnsquota.Client{
 			BaseURL:    cfg.DNSURL,
 			AccessHash: cfg.DNSAccessHash,
 		},
 	}
 	if cfg.DNSAccessHash == "" {
-		logger.Printf("warning: DNS access hash empty (expected in /etc/xmobile-dns-register*.env) — catalog domain quota enforcement disabled")
+		logger.Printf("warning: DNS access hash empty (expected in /etc/xmobile-dns-register*.env) — using fallback domain account limit %d", domaincap.FallbackMaxAccounts)
 	} else {
 		logger.Printf("DNS quota client: url=%s hash=set", cfg.DNSURL)
 	}
