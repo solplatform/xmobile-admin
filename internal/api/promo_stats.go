@@ -8,7 +8,6 @@ import (
 	"io"
 	"log"
 	"math/rand"
-	"net"
 	"net/http"
 	"os"
 	"strconv"
@@ -66,22 +65,21 @@ type PromoStats struct {
 // Flush happens at 00:00 local time ± jitter (0..30 min).
 // When XMOBILE_ADMIN_FORCE_FLUSH_PROMO=1 is set, lastFlushDate is cleared
 // so that the previous day's data is flushed immediately.
-func NewPromoStats(dnsURL, dnsAccessHash string, logger *log.Logger) *PromoStats {
+func NewPromoStats(dnsURL string, logger *log.Logger) *PromoStats {
 	// Random jitter 0..30 minutes.
 	jitter := rand.Intn(31) // inclusive 0..30
 
 	forceFlush := strings.TrimSpace(os.Getenv("XMOBILE_ADMIN_FORCE_FLUSH_PROMO")) == "1"
 
 	p := &PromoStats{
-		entries:         make(map[PromoStatsKey]*PromoStatsEntry),
+		entries: make(map[PromoStatsKey]*PromoStatsEntry),
 		dnsClient: &dnsquota.Client{
-			BaseURL:    dnsURL,
-			AccessHash: dnsAccessHash,
+			BaseURL: dnsURL,
 		},
-		log:           logger,
-		flushMinuteBase: 0, // 00:00
-		flushJitterMin:  jitter,
-		flushTick:       5,
+		log:                 logger,
+		flushMinuteBase:     0, // 00:00
+		flushJitterMin:      jitter,
+		flushTick:           5,
 		forceResetLastFlush: forceFlush,
 	}
 
@@ -135,24 +133,24 @@ type PromoClickKey struct {
 
 // PromoClickEntry is a single accumulated click row.
 type PromoClickEntry struct {
-	Key          PromoClickKey
-	ClickCount   uint64
+	Key        PromoClickKey
+	ClickCount uint64
 }
 
 // ClickRecord is the in-memory accumulator for promo clicks.
 type ClickRecord struct {
-	mu      sync.Mutex
-	entries map[PromoClickKey]*PromoClickEntry
+	mu        sync.Mutex
+	entries   map[PromoClickKey]*PromoClickEntry
 	dnsClient *dnsquota.Client
-	log     *log.Logger
-	lastFlushDate string
+	log       *log.Logger
 }
 
 // NewClickRecord creates a new click accumulator.
-func NewClickRecord(dnsURL, dnsAccessHash string, logger *log.Logger) *ClickRecord {
+// No access hash: xmobile-dns promo-clicks is unauthenticated.
+func NewClickRecord(dnsURL string, logger *log.Logger) *ClickRecord {
 	cr := &ClickRecord{
 		entries:   make(map[PromoClickKey]*PromoClickEntry),
-		dnsClient: &dnsquota.Client{BaseURL: dnsURL, AccessHash: dnsAccessHash},
+		dnsClient: &dnsquota.Client{BaseURL: dnsURL},
 		log:       logger,
 	}
 	// Start background flush ticker.
@@ -160,7 +158,7 @@ func NewClickRecord(dnsURL, dnsAccessHash string, logger *log.Logger) *ClickReco
 	return cr
 }
 
-// runTicker checks every 5 minutes if it's time to flush yesterday's clicks.
+// runTicker checks every 5 minutes if there are past days' clicks to flush.
 func (p *ClickRecord) runTicker() {
 	ticker := time.NewTicker(5 * time.Minute)
 	defer ticker.Stop()
@@ -169,20 +167,24 @@ func (p *ClickRecord) runTicker() {
 	}
 }
 
-// maybeFlushClicks checks if it's time to flush yesterday's clicks.
+// maybeFlushClicks flushes accumulated clicks for every past date (< today).
+// Entries are removed only after a successful send, so a failed flush is
+// retried on the next tick (same behaviour as PromoStats).
 func (p *ClickRecord) maybeFlushClicks() {
-	now := time.Now()
-	flushTime := time.Date(now.Year(), now.Month(), now.Day(),
-		0, 0, 0, 0, now.Location())
-	if now.Before(flushTime) {
-		return
+	today := time.Now().Format("2006-01-02")
+
+	p.mu.Lock()
+	dates := make(map[string]struct{})
+	for key := range p.entries {
+		if key.StatDate < today {
+			dates[key.StatDate] = struct{}{}
+		}
 	}
-	yesterday := now.AddDate(0, 0, -1).Format("2006-01-02")
-	if p.lastFlushDate == yesterday {
-		return
+	p.mu.Unlock()
+
+	for date := range dates {
+		p.flushClicks(date)
 	}
-	p.flushClicks(yesterday)
-	p.lastFlushDate = yesterday
 }
 
 // RecordClick adds a promo click to the in-memory accumulator.
@@ -259,15 +261,15 @@ func (p *PromoStats) flushLocked(date string) {
 	for key, entry := range p.entries {
 		if key.StatDate == date {
 			rows = append(rows, dnsquota.PromoStatsRow{
-				StatDate:       key.StatDate,
-				Domain:         key.Domain,
-				CountryCode:    key.CountryCode,
-				RegionCode:     key.RegionCode,
-				RegionName:     key.RegionName,
-				CityID:         key.CityID,
-				CityName:       key.CityName,
-				PostalCode:     key.PostalCode,
-				RequestCount:   entry.RequestCount,
+				StatDate:     key.StatDate,
+				Domain:       key.Domain,
+				CountryCode:  key.CountryCode,
+				RegionCode:   key.RegionCode,
+				RegionName:   key.RegionName,
+				CityID:       key.CityID,
+				CityName:     key.CityName,
+				PostalCode:   key.PostalCode,
+				RequestCount: entry.RequestCount,
 			})
 		}
 	}
@@ -299,7 +301,8 @@ func (p *PromoStats) flushLocked(date string) {
 }
 
 // flushClicks sends accumulated clicks for the given date to xmobile-dns.
-func (p *ClickRecord) flushClicks(date string) {
+// Returns true on success (entries for date are cleared); false on failure (kept for retry).
+func (p *ClickRecord) flushClicks(date string) bool {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
@@ -331,7 +334,7 @@ func (p *ClickRecord) flushClicks(date string) {
 	}
 
 	if len(rows) == 0 {
-		return
+		return true
 	}
 
 	// Send clicks to xmobile-dns
@@ -378,19 +381,20 @@ func (p *ClickRecord) flushClicks(date string) {
 		strings.TrimRight(p.dnsClient.BaseURL, "/")+"/v1/admin/promo-clicks",
 		bytes.NewReader(body))
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+p.dnsClient.AccessHash)
+	// No auth: xmobile-dns promo-clicks is unauthenticated.
 
 	client := &http.Client{Timeout: 30 * time.Second}
 	resp, err := client.Do(req)
 	if err != nil {
-		p.log.Printf("promo-clicks: flush failed: %v", err)
-		return
+		p.log.Printf("promo-clicks: flush failed for %s: %v", date, err)
+		return false
 	}
 	defer resp.Body.Close()
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
 
 	if resp.StatusCode != http.StatusOK {
-		p.log.Printf("promo-clicks: HTTP %d", resp.StatusCode)
-		return
+		p.log.Printf("promo-clicks: HTTP %d for %s: %s", resp.StatusCode, date, strings.TrimSpace(string(raw)))
+		return false
 	}
 
 	for k := range p.entries {
@@ -398,7 +402,8 @@ func (p *ClickRecord) flushClicks(date string) {
 			delete(p.entries, k)
 		}
 	}
-	p.log.Printf("promo-clicks: flushed %d rows for %s", len(rows), date)
+	p.log.Printf("promo-clicks: flushed %d rows for %s successfully", len(rows), date)
+	return true
 }
 
 // handlePromoRequest tracks a promo request from the Android app.
@@ -481,6 +486,20 @@ func (s *Server) handlePromoDump(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// handlePromoClicksDump returns the current in-memory click accumulator state.
+// GET /v1/admin/promo/clicks/dump — no auth required.
+func (s *Server) handlePromoClicksDump(w http.ResponseWriter, r *http.Request) {
+	if s.Clicks == nil {
+		writeJSON(w, http.StatusOK, map[string]any{"rows": []any{}, "total": 0})
+		return
+	}
+	rows := s.Clicks.Dump()
+	writeJSON(w, http.StatusOK, map[string]any{
+		"rows":  rows,
+		"total": len(rows),
+	})
+}
+
 // Dump returns a snapshot of the current in-memory accumulator.
 // Used by GET /v1/admin/promo/dump for debugging/monitoring.
 func (p *PromoStats) Dump() []PromoDumpRow {
@@ -515,6 +534,40 @@ type PromoDumpRow struct {
 	CityName     string `json:"city_name"`
 	PostalCode   string `json:"postal_code"`
 	RequestCount uint64 `json:"request_count"`
+}
+
+// PromoClickDumpRow is the output of ClickRecord.Dump().
+type PromoClickDumpRow struct {
+	StatDate    string `json:"stat_date"`
+	Domain      string `json:"domain"`
+	CountryCode string `json:"country_code"`
+	RegionCode  uint32 `json:"region_code"`
+	RegionName  string `json:"region_name"`
+	CityID      uint32 `json:"city_id"`
+	CityName    string `json:"city_name"`
+	ClickCount  uint64 `json:"click_count"`
+}
+
+// Dump returns a snapshot of the current in-memory click accumulator.
+// Used by GET /v1/admin/promo/clicks/dump for debugging/monitoring.
+func (p *ClickRecord) Dump() []PromoClickDumpRow {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+
+	rows := make([]PromoClickDumpRow, 0, len(p.entries))
+	for key, entry := range p.entries {
+		rows = append(rows, PromoClickDumpRow{
+			StatDate:    key.StatDate,
+			Domain:      key.Domain,
+			CountryCode: key.CountryCode,
+			RegionCode:  key.RegionCode,
+			RegionName:  key.RegionName,
+			CityID:      key.CityID,
+			CityName:    key.CityName,
+			ClickCount:  entry.ClickCount,
+		})
+	}
+	return rows
 }
 
 // parseUint32 safely parses a string to uint32.
@@ -555,11 +608,6 @@ func (s *Server) handlePromoStatsProxy(w http.ResponseWriter, r *http.Request, _
 	if err != nil {
 		writeErr(w, http.StatusInternalServerError, "failed to build request")
 		return
-	}
-
-	// Add auth header
-	if s.Config.DNSAccessHash != "" {
-		req.Header.Set("X-Admin-Token", s.Config.DNSAccessHash)
 	}
 
 	// Forward the filter params to xmobile-dns
@@ -614,46 +662,4 @@ func (s *Server) handlePromoStatsProxy(w http.ResponseWriter, r *http.Request, _
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusOK)
 	w.Write(body)
-}
-
-// verifyDomainToServerIP checks that the domain resolves to this server's public IP.
-// Accounts are issued from domains hosted on this server, so the domain MUST
-// resolve to the server's public IP. This prevents domain spoofing.
-func verifyDomainToServerIP(domain string) error {
-	if domain == "" {
-		return nil // already checked before
-	}
-
-	// Get server's public IP first — if not set, skip verification (development).
-	serverIP := serverPublicIP()
-	if serverIP == "" {
-		return nil
-	}
-
-	// Resolve domain to IPs.
-	ips, err := net.LookupIP(domain)
-	if err != nil {
-		return fmt.Errorf("lookup %s: %w", domain, err)
-	}
-
-	// Check if any resolved IP matches the server's public IP.
-	for _, ip := range ips {
-		if ip.String() == serverIP {
-			return nil // match found
-		}
-	}
-
-	return fmt.Errorf("domain %s resolves to %v, expected %s", domain, ips, serverIP)
-}
-
-// serverPublicIP returns the server's public IP address.
-// Read from SERVER_PUBLIC_IP env var, or resolved from the request's Host header.
-func serverPublicIP() string {
-	ip := strings.TrimSpace(os.Getenv("SERVER_PUBLIC_IP"))
-	if ip != "" {
-		return ip
-	}
-	// Fallback: try to resolve the hostname from the request.
-	// This is set dynamically per-request in the handler.
-	return ""
 }

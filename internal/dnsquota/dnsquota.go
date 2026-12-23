@@ -88,20 +88,21 @@ func (c *Client) Fetch(ctx context.Context, domain string) (Result, error) {
 
 // PromoStatsRow matches the xmobile-dns payload.
 type PromoStatsRow struct {
-	StatDate       string `json:"stat_date"`
-	Domain         string `json:"domain"`
-	CountryCode    string `json:"country_code"`
-	RegionCode     uint32 `json:"region_code"`
-	RegionName     string `json:"region_name"`
-	CityID         uint32 `json:"city_id"`
-	CityName       string `json:"city_name"`
-	PostalCode     string `json:"postal_code"`
-	RequestCount   uint64 `json:"request_count"`
+	StatDate     string `json:"stat_date"`
+	Domain       string `json:"domain"`
+	CountryCode  string `json:"country_code"`
+	RegionCode   uint32 `json:"region_code"`
+	RegionName   string `json:"region_name"`
+	CityID       uint32 `json:"city_id"`
+	CityName     string `json:"city_name"`
+	PostalCode   string `json:"postal_code"`
+	RequestCount uint64 `json:"request_count"`
 }
 
 // SendPromoStats sends aggregated promo stats to xmobile-dns.
+// No auth: xmobile-dns accepts promo-stats without access_hash (domain verify only).
 func (c *Client) SendPromoStats(rows []PromoStatsRow) error {
-	if !c.configured() {
+	if strings.TrimSpace(c.BaseURL) == "" {
 		return fmt.Errorf("dns promo client not configured")
 	}
 	body, _ := json.Marshal(map[string]any{
@@ -114,7 +115,6 @@ func (c *Client) SendPromoStats(rows []PromoStatsRow) error {
 		return err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Authorization", "Bearer "+c.AccessHash)
 	client := c.HTTP
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}

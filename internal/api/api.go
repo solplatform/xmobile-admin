@@ -45,6 +45,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("GET /v1/admin/promo/request", s.handlePromoRequest)
 	mux.HandleFunc("GET /v1/admin/promo/click", s.handlePromoClick)
 	mux.HandleFunc("GET /v1/admin/promo/dump", s.handlePromoDump)
+	mux.HandleFunc("GET /v1/admin/promo/clicks/dump", s.handlePromoClicksDump)
 	mux.HandleFunc("GET /v1/admin/promo-stats", s.auth(s.handlePromoStatsProxy))
 	mux.HandleFunc("POST /v1/admin/login", s.handleLogin)
 	mux.HandleFunc("POST /v1/admin/logout", s.auth(s.handleLogout))
@@ -57,7 +58,7 @@ func (s *Server) Handler() http.Handler {
 	mux.HandleFunc("POST /v1/admin/admins", s.auth(s.handleCreateAdmin))
 	mux.HandleFunc("PATCH /v1/admin/admins/{id}", s.auth(s.handlePatchAdmin))
 	mux.HandleFunc("DELETE /v1/admin/admins/{id}", s.auth(s.handleDeleteInBranch))
-	mux.HandleFunc("GET /internal/firebase-key", s.handleFirebaseKeyProxy)
+	mux.HandleFunc("GET /internal/firebase-key", s.internalOnly(s.handleFirebaseKeyProxy))
 	return s.withCORS(mux)
 }
 
@@ -1016,8 +1017,43 @@ func (s *Server) withCORS(next http.Handler) http.Handler {
 	})
 }
 
+// internalOnly wraps a handler with a check that the request comes from a
+// trusted internal address (localhost or private RFC1918 ranges).
+// This prevents external clients from reaching internal-only endpoints.
+func (s *Server) internalOnly(next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		ip := r.RemoteAddr
+		if idx := strings.LastIndexByte(ip, ':'); idx != -1 {
+			ip = ip[:idx]
+		}
+		if !isInternalIP(ip) {
+			s.Log.Printf("internal-only rejected: %s", r.RemoteAddr)
+			writeErr(w, http.StatusForbidden, "internal endpoint")
+			return
+		}
+		next(w, r)
+	}
+}
+
+// isInternalIP returns true if the IP is localhost or a private RFC1918 address.
+func isInternalIP(ip string) bool {
+	if ip == "127.0.0.1" || ip == "::1" || ip == "localhost" {
+		return true
+	}
+	parsed := net.ParseIP(ip)
+	if parsed == nil {
+		return false
+	}
+	// 10.0.0.0/8
+	if parsed.IsPrivate() {
+		return true
+	}
+	return false
+}
+
 // handleFirebaseKeyProxy proxies the request to xmobile-dns /v1/domains/firebase-key.
 // GET /internal/firebase-key?domain=X
+// Protection: internal-only endpoint, accessible only from localhost or private network (RFC1918).
 // Reads DNSURL and DNSAccessHash from config (same source as account-quota).
 // Returns 503 if xmobile-dns is unreachable.
 func (s *Server) handleFirebaseKeyProxy(w http.ResponseWriter, r *http.Request) {
@@ -1041,7 +1077,6 @@ func (s *Server) handleFirebaseKeyProxy(w http.ResponseWriter, r *http.Request) 
 	}
 	q := parsed.Query()
 	q.Set("domain", domain)
-	q.Set("access_hash", s.Config.DNSAccessHash)
 	parsed.RawQuery = q.Encode()
 
 	client := &http.Client{Timeout: 10 * time.Second}

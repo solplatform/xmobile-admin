@@ -50,8 +50,8 @@ func main() {
 	defer geoMgr.Close()
 
 	// Initialize promo stats accumulator (in-memory, flushes daily to xmobile-dns).
-	promo := api.NewPromoStats(cfg.DNSURL, cfg.DNSAccessHash, logger)
-	clicks := api.NewClickRecord(cfg.DNSURL, cfg.DNSAccessHash, logger)
+	promo := api.NewPromoStats(cfg.DNSURL, logger)
+	clicks := api.NewClickRecord(cfg.DNSURL, logger)
 
 	srvAPI := &api.Server{Store: st, Config: cfg, Log: logger, Cap: capGuard, Geo: geoMgr, Promo: promo, Clicks: clicks}
 	httpSrv := &http.Server{

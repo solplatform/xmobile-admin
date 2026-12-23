@@ -6,7 +6,6 @@ import (
 	"log"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
@@ -149,12 +148,6 @@ func TestHandlePromoRequest(t *testing.T) {
 			req := httptest.NewRequest(http.MethodGet, tc.url, nil)
 			rr := httptest.NewRecorder()
 
-			// Skip domain verification in tests by setting env var.
-			// In production, SERVER_PUBLIC_IP must be set to the server's public IP.
-			oldEnv := os.Getenv("SERVER_PUBLIC_IP")
-			os.Setenv("SERVER_PUBLIC_IP", "")
-			t.Cleanup(func() { os.Setenv("SERVER_PUBLIC_IP", oldEnv) })
-
 			srv.handlePromoRequest(rr, req)
 
 			if rr.Code != tc.expectedCode {
@@ -222,6 +215,57 @@ func TestSendPromoStats_Unconfigured(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "not configured") {
 		t.Errorf("error = %q, want 'not configured'", err.Error())
+	}
+}
+
+func TestClickRecord_FlushFailureKeepsEntriesAndRetries(t *testing.T) {
+	logger := log.New(io.Discard, "", 0)
+	var calls int
+	fail := true
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls++
+		if fail {
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	cr := &ClickRecord{
+		entries:   make(map[PromoClickKey]*PromoClickEntry),
+		dnsClient: &dnsquota.Client{BaseURL: srv.URL},
+		log:       logger,
+	}
+	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+	cr.mu.Lock()
+	cr.entries[PromoClickKey{StatDate: yesterday, Domain: "test.solsip.com", CountryCode: "RU"}] = &PromoClickEntry{ClickCount: 2}
+	cr.mu.Unlock()
+
+	// First tick: DNS returns 500 -> entries must be kept for retry.
+	cr.maybeFlushClicks()
+	if calls != 1 {
+		t.Fatalf("calls = %d, want 1", calls)
+	}
+	cr.mu.Lock()
+	left := len(cr.entries)
+	cr.mu.Unlock()
+	if left != 1 {
+		t.Fatalf("entries after failed flush = %d, want 1", left)
+	}
+
+	// Second tick: DNS OK -> flushed and cleared.
+	fail = false
+	cr.maybeFlushClicks()
+	if calls != 2 {
+		t.Fatalf("calls = %d, want 2", calls)
+	}
+	cr.mu.Lock()
+	left = len(cr.entries)
+	cr.mu.Unlock()
+	if left != 0 {
+		t.Fatalf("entries after successful flush = %d, want 0", left)
 	}
 }
 
